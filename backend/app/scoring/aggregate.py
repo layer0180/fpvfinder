@@ -34,6 +34,14 @@ PROTECTED_CODES = {
 STRICT_PROTECTED_CODES = frozenset(PROTECTED_CODES.values())
 
 
+# § 21h LuftVO: lateral distance to railways and federal roads, unless the
+# flight always stays lower than it is far away - so a warning, not a block.
+LATERAL_CLEARANCE_M = 100.0
+
+# Within this distance a protected area is easily entered in flight.
+PROTECTED_NEAR_M = 300.0
+
+
 def apply_hard_rules(features: dict[str, Any], config: dict[str, Any]) -> np.ndarray:
     """
     Boolean mask: which points violate a hard rule?
@@ -53,15 +61,11 @@ def apply_hard_rules(features: dict[str, Any], config: dict[str, Any]) -> np.nda
         blocked |= np.asarray(features["in_protected"]) & np.asarray(features["protected_strict"])
 
     if rules.get("block_in_airport_zone", True):
-        kinds = features["aerodrome_kind"]
-        radius = np.array(
-            [
-                float(rules.get("heliport_radius_m", 1000)) if k == "heliport"
-                else float(rules.get("airport_radius_m", 1500))
-                for k in kinds
-            ]
-        )
-        blocked |= features["d_aerodrome"] < radius
+        blocked |= features["d_heliport"] < float(rules.get("heliport_radius_m", 1000))
+        blocked |= features["d_airfield"] < float(rules.get("airport_radius_m", 1500))
+
+    if rules.get("block_in_military_area", True):
+        blocked |= features["in_military"]
 
     # Manually maintained no-fly zones (data/airspace.geojson)
     zone_severity = features.get("zone_severity")
@@ -142,20 +146,28 @@ def build_warnings(features: dict[str, Any], i: int, config: dict[str, Any]) -> 
             landscape_named = True
             add(LEVEL_WARNING, "protected_landscape", f"Inside “{label}” (landscape protection) - check the local rules.", name=name)
 
-    d_aero = float(features["d_aerodrome"][i])
-    kind = features["aerodrome_kind"][i]
-    aero_limit = float(rules["heliport_radius_m"] if kind == "heliport" else rules["airport_radius_m"])
-    if d_aero < aero_limit:
-        name = features["aerodrome_name"][i]
-        add(LEVEL_DANGER, "aerodrome_too_close", f"Only {_fmt(d_aero)} to “{name or 'an aerodrome'}” - check the control zone!", name=name, distance_m=d_aero)
-    elif d_aero < aero_limit * 2:
+    d_strict = float(features["d_protected_strict"][i])
+    if 0 < d_strict < PROTECTED_NEAR_M and not any(kind in STRICT_KINDS for kind, _ in features["protected_hits"][i]):
+        name = features["protected_strict_name"][i]
         add(
-            LEVEL_INFO,
-            "aerodrome_near",
-            f"Aerodrome “{features['aerodrome_name'][i] or '?'}” {_fmt(d_aero)} away.",
-            name=features["aerodrome_name"][i],
-            distance_m=d_aero,
+            LEVEL_WARNING,
+            "protected_near",
+            f"Only {_fmt(d_strict)} to “{name or 'a protected area'}” - do not fly into it, drone flights are prohibited there.",
+            name=name,
+            distance_m=d_strict,
         )
+
+    for prefix, limit_key in (("airfield", "airport_radius_m"), ("heliport", "heliport_radius_m")):
+        d_aero = float(features[f"d_{prefix}"][i])
+        aero_limit = float(rules[limit_key])
+        name = features[f"{prefix}_name"][i]
+        if d_aero < aero_limit:
+            add(LEVEL_DANGER, "aerodrome_too_close", f"Only {_fmt(d_aero)} to “{name or 'an aerodrome'}” - check the control zone!", name=name, distance_m=d_aero)
+        elif d_aero < aero_limit * 2:
+            add(LEVEL_INFO, "aerodrome_near", f"Aerodrome “{name or '?'}” {_fmt(d_aero)} away.", name=name, distance_m=d_aero)
+
+    if features["in_military"][i]:
+        add(LEVEL_DANGER, "military", "Military area.")
 
     zone_names = features.get("zone_names")
     if zone_names is not None and zone_names[i]:
@@ -173,13 +185,28 @@ def build_warnings(features: dict[str, Any], i: int, config: dict[str, Any]) -> 
     d_rail = float(features["d_railway"][i])
     if d_rail < float(rules["min_dist_railway_m"]):
         add(LEVEL_DANGER, "railway_too_close", f"Railway line {_fmt(d_rail)} away.", distance_m=d_rail)
+    elif d_rail < LATERAL_CLEARANCE_M:
+        add(
+            LEVEL_WARNING,
+            "railway_clearance",
+            f"Railway line {_fmt(d_rail)} away - 100 m lateral distance required, unless you always fly lower than you are far away.",
+            distance_m=d_rail,
+        )
     elif d_rail < 200:
         add(LEVEL_WARNING, "railway_near", f"Railway line {_fmt(d_rail)} away.", distance_m=d_rail)
 
     d_road = float(features["d_road"][i])
     if d_road < float(rules["min_dist_road_m"]):
         add(LEVEL_DANGER, "road_too_close", f"Road {_fmt(d_road)} away - too close for safe operation.", distance_m=d_road)
-    elif d_road < 80:
+    d_federal = float(features["d_federal_road"][i])
+    if float(rules["min_dist_road_m"]) <= d_federal < LATERAL_CLEARANCE_M:
+        add(
+            LEVEL_WARNING,
+            "federal_road_clearance",
+            f"Motorway or federal road {_fmt(d_federal)} away - 100 m lateral distance required, unless you always fly lower than you are far away.",
+            distance_m=d_federal,
+        )
+    elif float(rules["min_dist_road_m"]) <= d_road < 80:
         add(LEVEL_WARNING, "road_near", f"Road {_fmt(d_road)} away.", distance_m=d_road)
 
     d_building = float(features["d_building"][i])
@@ -217,8 +244,6 @@ def build_warnings(features: dict[str, Any], i: int, config: dict[str, Any]) -> 
         )
     elif category == "water":
         add(LEVEL_DANGER, "on_water", "This point sits on water - no launch spot.")
-    elif category == "military":
-        add(LEVEL_DANGER, "military", "Military area.")
 
     d_water = float(features["d_water"][i])
     if 0 < d_water < 50 and category != "water":

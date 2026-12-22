@@ -60,12 +60,6 @@ class JobRegistry:
         self._jobs[job.id] = job
         return job
 
-    def create_finished(self, result: Any) -> Job:
-        """A job that is done on arrival - for results served from the cache."""
-        job = self.create()
-        job.status, job.progress, job.message, job.result = "done", 1.0, "Done", result
-        return job
-
     def get(self, job_id: str) -> Job | None:
         return self._jobs.get(job_id)
 
@@ -119,6 +113,37 @@ class JobRegistry:
         ]
         for jid in stale:
             self._jobs.pop(jid, None)
+
+
+def finished_status(result: Any) -> dict[str, Any]:
+    """
+    The status of a job that is done on arrival, for results served from the
+    cache. Never registered: nobody polls it, and thousands of visitors opening
+    the same link would otherwise pin a copy of the result in memory each.
+    """
+    return Job(id=uuid.uuid4().hex[:12], status="done", progress=1.0, message="Done", result=result).to_dict()
+
+
+async def run_blocking(fn: Callable[..., Any], *args: Any) -> Any:
+    """
+    ``asyncio.to_thread`` that waits for the thread even when cancelled.
+
+    A thread cannot be stopped. Were the caller to give up its search slot
+    while the thread still computes, the next search would run next to it and
+    SEARCH_MAX_CONCURRENT would no longer bound the memory in use.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                pass  # cancelled again - the thread is still running
+        if not task.cancelled():
+            task.exception()  # retrieved, so asyncio does not log it
+        raise
 
 
 def progress_reporter(job: Job, start: float, end: float, total_hint: int = 1):

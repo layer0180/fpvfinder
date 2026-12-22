@@ -143,6 +143,8 @@ def compute_features(layers: OsmLayers, px: np.ndarray, py: np.ndarray) -> dict[
         layers.road_names[i] if 0 <= i < len(layers.road_names) else "" for i in road_idx
     ]
 
+    features["d_federal_road"], _ = _nearest_distance(layers.federal_roads, query_points, n)
+
     # ---- Paths (recreational traffic) --------------------------------------
     d_path, d_path_eff, _ = _weighted_nearest(layers.paths, layers.path_traffic, query_points, n)
     features["d_path"] = d_path
@@ -183,6 +185,11 @@ def compute_features(layers: OsmLayers, px: np.ndarray, py: np.ndarray) -> dict[
     features["category"] = category
     features["area_name"] = area_name
 
+    # Any military area counts, not just the smallest area at the point: most of
+    # a training ground is mapped as the forest and heath it consists of.
+    military = [g for g, c in zip(layers.areas, layers.area_category) if c == "military"]
+    features["in_military"] = _nearest_distance(military, query_points, n)[0] <= 0.0
+
     # ---- Distance to built-up and recreational areas (EU A3) --------------
     built_up = [g for g, c in zip(layers.areas, layers.area_category) if c in BUILT_UP_CATEGORIES]
     recreation = [g for g, c in zip(layers.areas, layers.area_category) if c in RECREATION_CATEGORIES]
@@ -202,21 +209,26 @@ def compute_features(layers: OsmLayers, px: np.ndarray, py: np.ndarray) -> dict[
     features["protected_strict"] = protected_strict
     features["protected_hits"] = protected_hits
     features["d_protected"] = d_protected
+    strict = [i for i, c in enumerate(layers.protected_class) if c == "strict"]
+    d_strict, strict_idx = _nearest_distance([layers.protected[i] for i in strict], query_points, n)
+    features["d_protected_strict"] = d_strict
+    features["protected_strict_name"] = [layers.protected_name[strict[i]] if i >= 0 else "" for i in strict_idx]
 
     # ---- Aerodromes --------------------------------------------------------
-    aero_geoms = [a[0] for a in layers.aerodromes]
-    d_aero, aero_idx = _nearest_distance(aero_geoms, query_points, n)
-    features["d_aerodrome"] = d_aero
-    features["aerodrome_kind"] = [
-        layers.aerodromes[i][1] if 0 <= i < len(layers.aerodromes) else "" for i in aero_idx
-    ]
-    features["aerodrome_name"] = [
-        layers.aerodromes[i][2] if 0 <= i < len(layers.aerodromes) else "" for i in aero_idx
-    ]
+    # Heliports have a radius of their own, so each kind needs its own nearest
+    # one: a heliport close by must not hide an airfield a little further away.
+    for prefix, members in (
+        ("heliport", [a for a in layers.aerodromes if a[1] == "heliport"]),
+        ("airfield", [a for a in layers.aerodromes if a[1] != "heliport"]),
+    ):
+        distance, idx = _nearest_distance([a[0] for a in members], query_points, n)
+        features[f"d_{prefix}"] = distance
+        features[f"{prefix}_name"] = [members[i][2] if i >= 0 else "" for i in idx]
+    features["d_aerodrome"] = np.minimum(features["d_heliport"], features["d_airfield"])
 
-    # ---- Placeholders for external sources (filled in later) --------------
-    features["strava"] = np.zeros(n)        # 0 = no known activity
-    features["d_strava"] = np.full(n, FAR_AWAY_M)   # no busy route nearby
+    # ---- Placeholder for the population raster (filled in later) ----------
+    # No such stand-in for Strava: without a reading its keys stay absent, and
+    # score_solitude leaves the components out instead of rating them perfect.
     features["population"] = np.full(n, np.nan)
 
     return features

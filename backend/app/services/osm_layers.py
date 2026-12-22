@@ -15,7 +15,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
-from shapely.geometry import LineString, Point, Polygon
+import shapely
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 
 from app.osm.codec import BUILDING_BATCH, ROUTE_TAG, latlon
@@ -97,6 +98,11 @@ TOURISM_AREA_MAP = {
 
 # Areas counting as tree cover / obstacles (structure bonus plus obstacle warning)
 TREE_CATEGORIES = {"forest", "scrub", "orchard"}
+
+
+# Bundesfernstraßen (§ 21h LuftVO): motorways and federal roads. In Germany
+# "primary" is by convention a Bundesstraße; the store keeps no ref tag to check.
+FEDERAL_ROADS = {"motorway", "trunk", "primary"}
 
 
 def classify_area(tags: dict[str, str]) -> str | None:
@@ -223,6 +229,7 @@ class OsmLayers:
     road_traffic: list[float] = field(default_factory=list)   # "people" weight
     road_safety: list[float] = field(default_factory=list)    # "safety clearance" weight
     road_names: list[str] = field(default_factory=list)
+    federal_roads: list[BaseGeometry] = field(default_factory=list)  # a subset of roads
 
     # Ways without motor traffic (recreational use)
     paths: list[BaseGeometry] = field(default_factory=list)
@@ -288,14 +295,15 @@ def _coords_from_geometry(geometry: Any, proj: LocalProjection) -> list[tuple[fl
 
 
 def _make_geometry(coords: list[tuple[float, float]], tags: dict[str, str]) -> BaseGeometry | None:
-    """Builds a polygon or line string, repairing broken polygons on the way."""
+    """Builds a (multi)polygon or line string, repairing broken polygons on the way."""
     if len(coords) < 2:
         return None
     if is_area_geometry(coords, tags):
         try:
             poly = Polygon(coords)
             if not poly.is_valid:
-                poly = poly.buffer(0)  # the classic self-intersection fix
+                # Not buffer(0): that drops one half of a figure of eight.
+                poly = MultiPolygon(_polygons(shapely.make_valid(poly)))
             if poly.is_empty or poly.area <= 0:
                 return None
             return poly.simplify(SIMPLIFY_TOLERANCE_M, preserve_topology=True)
@@ -305,6 +313,13 @@ def _make_geometry(coords: list[tuple[float, float]], tags: dict[str, str]) -> B
         return LineString(coords).simplify(SIMPLIFY_TOLERANCE_M, preserve_topology=False)
     except (ValueError, TypeError):
         return None
+
+
+def _polygons(geom: BaseGeometry) -> list[Polygon]:
+    """The polygons in a geometry - the lookups downstream know no multipolygons."""
+    if isinstance(geom, Polygon):
+        return [geom]
+    return [p for part in getattr(geom, "geoms", ()) for p in _polygons(part)]
 
 
 def build_layers(
@@ -433,6 +448,20 @@ def _parse_way_geometry(
     path_classes: dict[str, float],
     route_weights: dict[str, float],
 ) -> None:
+    # Slip roads carry the traffic of the road they belong to.
+    highway = tags.get("highway", "").removesuffix("_link")
+    linear = (
+        highway in road_classes
+        or highway in path_classes
+        or "railway" in tags
+        or tags.get("power") in ("line", "minor_line")
+        or tags.get("natural") == "tree_row"
+    )
+    if linear and tags.get("area") != "yes":
+        # A track around a meadow is a loop, not an area: as a polygon it
+        # would put every point of the meadow 0 m from the track.
+        tags = {**tags, "area": "no"}
+
     geom = _make_geometry(coords, tags)
     if geom is None or geom.is_empty:
         return
@@ -445,13 +474,14 @@ def _parse_way_geometry(
         layers.route_weight.append(float(route_weights.get(level, route_weights.get("other", 0.6))))
 
     # ---- Linear features ---------------------------------------------------
-    highway = tags.get("highway")
     if highway:
         if highway in road_classes:
             layers.roads.append(geom)
             layers.road_traffic.append(float(road_classes[highway]["weight"]))
             layers.road_safety.append(float(road_classes[highway]["safety"]))
             layers.road_names.append(tags.get("name", ""))
+            if highway in FEDERAL_ROADS:
+                layers.federal_roads.append(geom)
             return
         if highway in path_classes:
             layers.paths.append(geom)
@@ -473,11 +503,13 @@ def _parse_way_geometry(
 
     # ---- Areas --------------------------------------------------------------
     if is_protected(tags):
-        layers.protected.append(geom)
-        layers.protected_name.append(tags.get("name", ""))
         kind = protect_kind(tags)
-        layers.protected_kind.append(kind)
-        layers.protected_class.append("strict" if kind in STRICT_KINDS else "landscape")
+        # An outline that does not close stays a line: good for the distance.
+        for part in _polygons(geom) or [geom]:
+            layers.protected.append(part)
+            layers.protected_name.append(tags.get("name", ""))
+            layers.protected_kind.append(kind)
+            layers.protected_class.append("strict" if kind in STRICT_KINDS else "landscape")
         # No return on purpose: a nature reserve is also a land use.
 
     category = classify_area(tags)
@@ -489,9 +521,9 @@ def _parse_way_geometry(
 
     # Only genuine areas go into the land use layer (line strings are useless
     # for "is this point inside category X").
-    if isinstance(geom, Polygon):
-        layers.areas.append(geom)
+    for part in _polygons(geom):
+        layers.areas.append(part)
         layers.area_category.append(category)
         layers.area_name.append(tags.get("name", ""))
         if category in TREE_CATEGORIES:
-            layers.trees.append(geom)
+            layers.trees.append(part)

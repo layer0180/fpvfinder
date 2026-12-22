@@ -31,7 +31,7 @@ from app.scoring.flyability import score_flyability
 from app.scoring.solitude import score_solitude
 from app.services.airspace import AirspaceZones
 from app.services.grid import adaptive_spacing, build_grid
-from app.services.jobs import Job
+from app.services.jobs import Job, run_blocking
 from app.services.osm_layers import build_layers
 from app.services.overpass import OutsideCoverageError, OverpassClient
 from app.services.population import PopulationRaster
@@ -141,11 +141,11 @@ async def run_search(request: SearchRequest, job: Job | None = None) -> dict[str
     # A building batch from the local store stands for many buildings.
     n_elements = sum(len(el["lat"]) if el.get("type") == BUILDING_BATCH else 1 for el in elements)
     await report(0.58, f"Processing {n_elements:,} OSM objects ...")
-    layers = await asyncio.to_thread(build_layers, elements, proj, config)
+    layers = await run_blocking(build_layers, elements, proj, config)
 
     # ---- 5. Geometric features ---------------------------------------------
     await report(0.66, f"Scoring {n_points:,} candidate points ...")
-    features = await asyncio.to_thread(compute_features, layers, px, py)
+    features = await run_blocking(compute_features, layers, px, py)
 
     # ---- 6. Custom no-fly zones --------------------------------------------
     # Disabled by default. When off the zone_* keys are simply absent, and both
@@ -167,8 +167,11 @@ async def run_search(request: SearchRequest, job: Job | None = None) -> dict[str
         heatmap.zoom = recommended_zoom(radius_m, heatmap.zoom)
         await report(0.74, "Evaluating the Strava heatmap ...")
         strava_sample = await heatmap.sample(lat_arr, lon_arr)
-        features["strava"] = strava_sample.intensity
-        features["d_strava"] = strava_sample.distance_m
+        # Nothing but errors is no reading: leave the component out rather than
+        # count every point as perfectly quiet.
+        if heatmap.last_error is None or strava_sample.intensity.any():
+            features["strava"] = strava_sample.intensity
+            features["d_strava"] = strava_sample.distance_m
         notes.extend(heatmap.notes)
         if heatmap.last_error:
             notes.append(heatmap.last_error)
@@ -177,7 +180,7 @@ async def run_search(request: SearchRequest, job: Job | None = None) -> dict[str
     raster = PopulationRaster(config)
     if raster.available:
         await report(0.80, "Sampling population density ...")
-        features["population"] = await asyncio.to_thread(raster.sample, lat_arr, lon_arr)
+        features["population"] = await run_blocking(raster.sample, lat_arr, lon_arr)
         raster.close()
     elif raster.error:
         notes.append(f"Population raster: {raster.error}")
@@ -290,6 +293,7 @@ def _serialize_points(
         distances = {
             out_key: round(float(min(features[feat_key][i], FAR_AWAY_M)), 1)
             for feat_key, out_key in EXPORTED_DISTANCES.items()
+            if feat_key in features
         }
         pop_value = float(population[i]) if not np.isnan(population[i]) else None
         category = features["category"][i]

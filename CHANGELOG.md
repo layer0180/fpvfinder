@@ -2,9 +2,33 @@
 
 ## Unreleased
 
+## 2.0.2 – 2026-12-22
+
 ### Fixed
+- **Memory under load:** results served from the cache no longer stay in memory
+  for 30 minutes per visitor, and finished searches keep only a reference.
+- **Identical searches at the same time run once;** the others wait for that
+  result instead of computing it again.
+- **Cancelling a search** frees its slot only when its computation has really
+  ended, so `SEARCH_MAX_CONCURRENT` holds. Map tiles are unpacked off the
+  event loop, which keeps the site responsive during a search.
+- **Cached results follow the scoring:** a new release or changed weights no
+  longer return scores up to seven days old.
+- **Aerodromes:** a closer heliport no longer hides an airfield whose radius
+  the spot lies in.
+- **Scores without the Strava heatmap** no longer count it as perfectly quiet.
+  They drop by about three to five points; the ranking hardly changes.
+- A track or road drawn as a closed loop is no longer taken for an area, which
+  put everything inside it 0 m from the path.
+- Slip roads count as roads. Self-crossing outlines keep their whole area.
 - Video modes in a browser without WebGL2 said "no results for this place";
   they now say that the map cannot be shown.
+
+### Changed
+- **Military areas are blocked,** including the forest and heath inside a
+  training ground, which had no warning at all before.
+- **New warnings:** a no-fly protected area within 300 m, and the 100 m lateral
+  distance to railways, motorways and federal roads (§ 21h LuftVO).
 
 ## 2.0.1 – 2026-10-28
 

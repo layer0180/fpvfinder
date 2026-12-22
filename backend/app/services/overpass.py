@@ -26,6 +26,7 @@ from app.config import SETTINGS
 from app.osm.codec import ROUTE_TAG
 from app.osm.store import OsmTileStore, get_store
 from app.services.cache import OverpassCache
+from app.services.jobs import run_blocking
 
 # Bump this whenever the query changes -> invalidates the cache.
 QUERY_VERSION = 4
@@ -228,11 +229,11 @@ class OverpassClient:
         for idx, (ix, iy) in enumerate(tiles):
             key = f"v{QUERY_VERSION}:{tile_deg:g}:{ix}:{iy}"
             max_age = self.settings.overpass_cache_ttl_days * 86400.0
-            elements = self.store.get(ix, iy, compact=True) if self.store else None
+            elements = await run_blocking(self.store.get, ix, iy, True) if self.store else None
             if elements is not None:
                 stats["tiles_local"] += 1
             else:
-                elements = self.cache.get(key, max_age_s=max_age)
+                elements = await run_blocking(self.cache.get, key, max_age)
                 if elements is not None:
                     stats["tiles_cached"] += 1
 

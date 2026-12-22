@@ -274,6 +274,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "min_dist_railway_m": 50,
         "block_in_protected_area": True,
         "block_in_airport_zone": True,
+        "block_in_military_area": True,
         "airport_radius_m": 1500,
         "heliport_radius_m": 1000,
         "penalty_factor": 0.15,

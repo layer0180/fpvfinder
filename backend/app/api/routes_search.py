@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
+from weakref import WeakValueDictionary
+
 from fastapi import APIRouter, HTTPException, Request
 
+from app import __version__
+from app.config import SETTINGS, get_config
 from app.limits import (
     SEARCH_LIMITER,
     SEARCH_SLOTS,
@@ -15,7 +22,7 @@ from app.models import JobStatus, SearchRequest, SearchResult, ShareCreate, Shar
 from app.osm.store import get_store
 from app.pipeline import run_search
 from app.services.appdb import get_db
-from app.services.jobs import REGISTRY, Job
+from app.services.jobs import REGISTRY, Job, finished_status
 
 router = APIRouter(prefix="/api", tags=["search"])
 
@@ -37,7 +44,24 @@ def _normalise(request: SearchRequest) -> None:
 def _result_key(request: SearchRequest) -> str:
     store = get_store()
     data_version = f"{store.region}@{store.data_timestamp}" if store else "overpass"
-    return get_db().result_key(request.model_dump(), data_version)
+    return get_db().result_key(request.model_dump(), f"{data_version}|{_scoring_version()}")
+
+
+def _scoring_version() -> str:
+    """Whatever else decides a score: the release, the weights, the optional sources."""
+    zones = SETTINGS.airspace_file
+    parts = [
+        __version__,
+        get_config(),
+        SETTINGS.strava_enabled,
+        zones.stat().st_mtime if SETTINGS.airspace_enabled and zones.exists() else None,
+    ]
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+# One lock per search under way, so identical requests wait for the first one
+# instead of each computing the same result. Entries vanish with their users.
+_IN_FLIGHT: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 async def _search_cached(request: SearchRequest, clamp_notes: list[str], job: Job | None = None) -> dict:
@@ -45,15 +69,21 @@ async def _search_cached(request: SearchRequest, clamp_notes: list[str], job: Jo
     key = _result_key(request)
     db = get_db()
     result = db.get_result(key)
-    if result is None:
-        if job is not None:
-            job.message = "Waiting for a free search slot ..."
-        async with SEARCH_SLOTS:
-            result = await run_search(request, job=job)
-        if clamp_notes:
-            result["notes"] = clamp_notes + result.get("notes", [])
-        result["result_id"] = key
-        db.put_result(key, result)
+    if result is not None:
+        return result
+    if job is not None:
+        job.message = "Waiting for a free search slot ..."
+    lock = _IN_FLIGHT.setdefault(key, asyncio.Lock())
+    async with lock:
+        # Somebody else may have finished the same search in the meantime.
+        result = db.get_result(key)
+        if result is None:
+            async with SEARCH_SLOTS:
+                result = await run_search(request, job=job)
+            if clamp_notes:
+                result["notes"] = clamp_notes + result.get("notes", [])
+            result["result_id"] = key
+            db.put_result(key, result)
     return result
 
 
@@ -86,7 +116,7 @@ async def start_search(request: SearchRequest, http_request: Request) -> JobStat
     # which matters exactly when everybody is searching for the same town.
     cached = get_db().get_result(_result_key(request))
     if cached is not None:
-        return JobStatus(**REGISTRY.create_finished(cached).to_dict())
+        return JobStatus(**finished_status(cached))
 
     enforce(SEARCH_LIMITER, http_request)
     _reject_if_busy()
@@ -94,8 +124,9 @@ async def start_search(request: SearchRequest, http_request: Request) -> JobStat
 
     async def work(j: Job):
         # The slot is held for the whole search, so the number of OSM extracts
-        # in memory at once stays bounded.
-        return await _search_cached(request, clamp_notes, job=j)
+        # in memory at once stays bounded. The job keeps only the key of the
+        # result: it is polled for up to 30 minutes, the result is megabytes.
+        return (await _search_cached(request, clamp_notes, job=j))["result_id"]
 
     REGISTRY.start(job, work)
     return JobStatus(**job.to_dict())
@@ -106,7 +137,12 @@ async def get_search(job_id: str) -> JobStatus:
     job = REGISTRY.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Unknown or expired job.")
-    return JobStatus(**job.to_dict())
+    status = job.to_dict()
+    if job.status == "done":
+        status["result"] = get_db().get_result(job.result)
+        if status["result"] is None:
+            raise HTTPException(status_code=404, detail="Unknown or expired job.")
+    return JobStatus(**status)
 
 
 @router.delete("/search/{job_id}", summary="Cancel a running search job")
